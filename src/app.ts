@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import express, { type ErrorRequestHandler, type Express } from "express";
 import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, type S3Client } from "@aws-sdk/client-s3";
 import type { AppConfig } from "./config";
@@ -56,12 +57,16 @@ async function fetchAndStoreTile({
   bucket,
   objectKey,
   originUrl,
+  existingBody,
+  forceStore = false,
   s3Client,
   fetchFn
 }: {
   bucket: string;
   objectKey: string;
   originUrl: string;
+  existingBody?: Buffer;
+  forceStore?: boolean;
   s3Client: Pick<S3Client, "send">;
   fetchFn: typeof fetch;
 }): Promise<{ body: Buffer; contentType: string; cacheControl: string }> {
@@ -80,16 +85,20 @@ async function fetchAndStoreTile({
   const body = Buffer.from(await originResponse.arrayBuffer());
   const contentType = originResponse.headers.get("content-type") || "application/octet-stream";
   const cacheControl = originResponse.headers.get("cache-control") || "public, max-age=300";
+  const hasChanged =
+    !existingBody || createHash("sha256").update(existingBody).digest("hex") !== createHash("sha256").update(body).digest("hex");
 
-  await s3Client.send(
-    new PutObjectCommand({
-      Bucket: bucket,
-      Key: objectKey,
-      Body: body,
-      ContentType: contentType,
-      CacheControl: cacheControl
-    })
-  );
+  if (forceStore || hasChanged) {
+    await s3Client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: objectKey,
+        Body: body,
+        ContentType: contentType,
+        CacheControl: cacheControl
+      })
+    );
+  }
 
   return { body, contentType, cacheControl };
 }
@@ -101,11 +110,46 @@ export function createApp({
   nowFn = Date.now
 }: AppDependencies): Express {
   const app = express();
+  const proxyMaps = Array.from(config.proxyMaps.keys());
+  const staleRefreshes = new Map<string, Promise<void>>();
+
+  function queueStaleRefresh(args: {
+    bucket: string;
+    objectKey: string;
+    originUrl: string;
+    existingBody: Buffer;
+  }): void {
+    if (staleRefreshes.has(args.objectKey)) {
+      return;
+    }
+
+    const refreshPromise = fetchAndStoreTile({
+      ...args,
+      forceStore: true,
+      s3Client,
+      fetchFn
+    })
+      .then(() => undefined)
+      .catch((error) => {
+        console.error(`Failed to refresh stale tile: ${args.objectKey}`, error);
+      })
+      .finally(() => {
+        staleRefreshes.delete(args.objectKey);
+      });
+
+    staleRefreshes.set(args.objectKey, refreshPromise);
+  }
+
+  app.get("/", (_req, res) => {
+    res.json({
+      maps: proxyMaps
+    });
+  });
 
   app.get("/health", (_req, res) => {
     res.json({
       ok: true,
-      maps: Array.from(config.proxyMaps.keys())
+      maps: proxyMaps
     });
   });
 
@@ -140,18 +184,17 @@ export function createApp({
       const cacheState = getCacheState(response.LastModified, config.cacheTtlMs, nowFn());
 
       if (cacheState.stale) {
-        const refreshed = await fetchAndStoreTile({
+        queueStaleRefresh({
           bucket: config.s3Bucket,
           objectKey,
           originUrl,
-          s3Client,
-          fetchFn
+          existingBody: body,
         });
 
-        res.set("Content-Type", refreshed.contentType);
-        res.set("Cache-Control", refreshed.cacheControl);
+        res.set("Content-Type", contentType);
+        res.set("Cache-Control", cacheControl);
         res.set("X-Cache", "STALE");
-        res.send(refreshed.body);
+        res.send(body);
         return;
       }
 

@@ -62,11 +62,29 @@ async function request({ port, path }: { port: number; path: string }): Promise<
   });
 }
 
+async function waitFor(assertion: () => void, timeoutMs = 1000): Promise<void> {
+  const startedAt = Date.now();
+
+  while (true) {
+    try {
+      assertion();
+      return;
+    } catch (error) {
+      if (Date.now() - startedAt >= timeoutMs) {
+        throw error;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+}
+
 test("fetches a tile from origin, writes it to s3, then serves subsequent requests from s3", async () => {
   const storedObjects = new Map<string, { body: Buffer; contentType: string; cacheControl: string }>();
   let fetchCount = 0;
   const app = createApp({
     config: createConfig(),
+    nowFn: () => new Date("2026-04-30T12:00:30.000Z").getTime(),
     s3Client: {
       async send(command) {
         if (command instanceof GetObjectCommand) {
@@ -129,6 +147,34 @@ test("fetches a tile from origin, writes it to s3, then serves subsequent reques
     assert.equal(second.body, "tile-data");
     assert.equal(second.headers["x-cache"], "HIT");
     assert.equal(fetchCount, 1);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+  }
+});
+
+test("returns supported maps at the root path", async () => {
+  const app = createApp({
+    config: createConfig({
+      PROXY_MAPS: "base=https://tile.openstreetmap.org,satellite=https://tiles.example.com/satellite"
+    }),
+    s3Client: {
+      async send() {
+        throw new Error("should not be called");
+      }
+    }
+  });
+
+  const { server, port } = await createServer(app);
+
+  try {
+    const response = await request({ port, path: "/" });
+    assert.equal(response.statusCode, 200);
+
+    const payload = JSON.parse(response.body) as {
+      maps: string[];
+    };
+
+    assert.deepEqual(payload.maps, ["base", "satellite"]);
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
   }
@@ -303,7 +349,7 @@ test("returns uncached metadata when the tile is absent from s3", async () => {
   }
 });
 
-test("refreshes stale s3 tiles and overwrites them", async () => {
+test("serves stale s3 tiles immediately and refreshes them in the background", async () => {
   const storedObjects = new Map<string, { body: Buffer; contentType: string; cacheControl: string }>([
     [
       "base/1/2/3.png",
@@ -370,10 +416,95 @@ test("refreshes stale s3 tiles and overwrites them", async () => {
   try {
     const response = await request({ port, path: "/tiles/base/1/2/3.png" });
     assert.equal(response.statusCode, 200);
-    assert.equal(response.body, "new-tile");
+    assert.equal(response.body, "old-tile");
     assert.equal(response.headers["x-cache"], "STALE");
     assert.equal(fetchCount, 1);
-    assert.equal(storedObjects.get("base/1/2/3.png")?.body.toString("utf8"), "new-tile");
+    await waitFor(() => {
+      assert.equal(storedObjects.get("base/1/2/3.png")?.body.toString("utf8"), "new-tile");
+      assert.equal(storedObjects.get("base/1/2/3.png")?.cacheControl, "public, max-age=120");
+    });
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+  }
+});
+
+test("refreshes stale s3 metadata even when the origin body hash matches", async () => {
+  const storedObjects = new Map<string, { body: Buffer; contentType: string; cacheControl: string }>([
+    [
+      "base/1/2/3.png",
+      {
+        body: Buffer.from("same-tile"),
+        contentType: "image/png",
+        cacheControl: "public, max-age=60"
+      }
+    ]
+  ]);
+  let fetchCount = 0;
+  let putCount = 0;
+  const app = createApp({
+    config: createConfig({ CACHE_TTL_MS: "60000" }),
+    nowFn: () => new Date("2026-04-30T12:02:00.000Z").getTime(),
+    s3Client: {
+      async send(command) {
+        if (command instanceof GetObjectCommand) {
+          const stored = storedObjects.get(command.input.Key as string);
+
+          if (!stored) {
+            const error = new Error("missing");
+            Object.assign(error, {
+              name: "NoSuchKey",
+              $metadata: { httpStatusCode: 404 }
+            });
+            throw error;
+          }
+
+          return {
+            Body: Readable.from([stored.body]),
+            ContentType: stored.contentType,
+            CacheControl: stored.cacheControl,
+            LastModified: new Date("2026-04-30T12:00:00.000Z")
+          };
+        }
+
+        if (command instanceof PutObjectCommand) {
+          putCount += 1;
+          storedObjects.set(command.input.Key as string, {
+            body: Buffer.from(command.input.Body as Buffer),
+            contentType: command.input.ContentType as string,
+            cacheControl: command.input.CacheControl as string
+          });
+          return {};
+        }
+
+        throw new Error("unexpected command");
+      }
+    },
+    fetchFn: async (input) => {
+      fetchCount += 1;
+      assert.equal(input, "https://tile.openstreetmap.org/1/2/3.png");
+      return new Response(Buffer.from("same-tile"), {
+        status: 200,
+        headers: {
+          "content-type": "image/png",
+          "cache-control": "public, max-age=120"
+        }
+      });
+    }
+  });
+
+  const { server, port } = await createServer(app);
+
+  try {
+    const response = await request({ port, path: "/tiles/base/1/2/3.png" });
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.body, "same-tile");
+    assert.equal(response.headers["x-cache"], "STALE");
+    assert.equal(fetchCount, 1);
+    await waitFor(() => {
+      assert.equal(putCount, 1);
+      assert.equal(storedObjects.get("base/1/2/3.png")?.body.toString("utf8"), "same-tile");
+      assert.equal(storedObjects.get("base/1/2/3.png")?.cacheControl, "public, max-age=120");
+    });
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
   }
