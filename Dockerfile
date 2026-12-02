@@ -11,8 +11,6 @@ RUN npm run build
 
 FROM node:24.23.0-alpine AS runtime
 
-RUN apk upgrade --no-cache
-
 WORKDIR /app
 
 ENV NODE_ENV=production
