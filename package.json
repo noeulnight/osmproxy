@@ -24,5 +24,10 @@
     "@types/node": "^24.9.1",
     "tsx": "^4.20.6",
     "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "express": {
+      "proxy-addr": "2.0.8"
+    }
   }
 }
